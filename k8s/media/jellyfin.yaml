@@ -1,0 +1,124 @@
+# Jellyfin media server (namespace: media).
+#
+# Reachable on the home LAN at <node-ip>:30096 and, from outside, only through Tailscale.
+# Storage is split on purpose:
+#   /config, /cache -> PVCs on the SSD (k3s local-path provisioner)
+#   /media          -> hostPath on the 1 TB HDD, mounted READ-ONLY so the app can never delete the library
+#
+# Before the first apply as non-root: the PVC directories created by local-path belong to root and must be
+# chowned to 1000:1000 on the node (sudo chown -R 1000:1000 /var/lib/rancher/k3s/storage/<pvc-dirs>).
+#
+# Apply:  kubectl apply -f jellyfin.yaml -f jellyfin-networkpolicy.yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: media
+
+---
+
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: jellyfin-config
+  namespace: media
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 2Gi
+
+---
+
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: jellyfin-cache
+  namespace: media
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 10Gi
+
+---
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: jellyfin
+  namespace: media
+  labels:
+    app: jellyfin
+spec:
+  # One replica: Jellyfin keeps its library in SQLite, which does not tolerate two writers.
+  replicas: 1
+  # Recreate: the old pod stops before the new one starts, so there are never two processes on the same database.
+  # Cost: a few seconds of downtime on every update.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: jellyfin
+  template:
+    metadata:
+      labels:
+        app: jellyfin
+    spec:
+      automountServiceAccountToken: false   # Jellyfin never talks to the Kubernetes API
+      securityContext:
+        runAsUser: 1000                     # the official image runs as root by default but accepts another user
+        runAsGroup: 1000
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: jellyfin
+          # Pinned by digest: a restart can never pull a different image. To update: change the digest, test, apply.
+          image: jellyfin/jellyfin@sha256:357724bf0ae27a672c7cbaa899db2d9abeb13dbd8657ccce750258a4c059d037
+          ports:
+            - containerPort: 8096
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            # Not readOnlyRootFilesystem: Jellyfin writes outside /config and /cache and breaks with it.
+          # No resource limits yet: software transcoding is CPU-bound and the right ceiling has not been measured.
+          # Intel Quick Sync (/dev/dri) is the planned fix (see README, "Next steps").
+          volumeMounts:
+            - name: config
+              mountPath: /config
+            - name: cache
+              mountPath: /cache
+            - name: media
+              mountPath: /media
+              readOnly: true
+      volumes:
+        - name: config
+          persistentVolumeClaim:
+            claimName: jellyfin-config
+        - name: cache
+          persistentVolumeClaim:
+            claimName: jellyfin-cache
+        - name: media
+          hostPath:
+            path: /srv/media     # movies/ and shows/ on the HDD
+            type: Directory      # must already exist
+
+---
+
+apiVersion: v1
+kind: Service
+metadata:
+  name: jellyfin
+  namespace: media
+spec:
+  type: NodePort
+  selector:
+    app: jellyfin
+  ports:
+    - port: 8096         # Service port inside the cluster
+      targetPort: 8096   # container port
+      nodePort: 30096    # port opened on the node (LAN and tailnet only; nothing is forwarded on the router)
+      protocol: TCP

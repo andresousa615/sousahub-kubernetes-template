@@ -1,0 +1,40 @@
+# Jellyfin egress isolation: only cluster DNS and the public internet (artwork, subtitles, metadata).
+# Jellyfin is open to the whole home LAN on NodePort 30096, so it is the most exposed pod at home. If it were
+# compromised it still could not reach n8n, the other services, other devices on the LAN or the tailnet.
+# Ingress is unchanged: TVs, phones and browsers keep opening <node-ip>:30096 (and the same over Tailscale).
+#
+# Undo: kubectl delete -f jellyfin-networkpolicy.yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: jellyfin-egress
+  namespace: media
+spec:
+  podSelector:
+    matchLabels:
+      app: jellyfin
+  policyTypes: ["Egress"]
+  egress:
+    # cluster DNS
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+    # public internet, excluding the home LAN, the cluster (10.x), CGNAT/Tailscale (100.64/10) and link-local
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 100.64.0.0/10
+              - 169.254.0.0/16

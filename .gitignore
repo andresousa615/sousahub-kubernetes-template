@@ -1,0 +1,6 @@
+# Never store secrets here: Secrets are created by command (read -s).
+*secret*.yaml
+*.pem
+*.key
+.env*
+.DS_Store

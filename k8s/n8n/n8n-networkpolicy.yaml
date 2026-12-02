@@ -1,0 +1,66 @@
+# n8n isolation, in two rules:
+#   egress:  only cluster DNS and the public internet (Google APIs). Even if someone got in through the webhook,
+#            n8n cannot reach the other services, the home LAN or the tailnet.
+#   ingress: only the gatekeeper (namespace hooks), which forwards nothing but POST /webhook/contacto.
+#            cloudflared is NOT allowed in: the editor shares the same port, so even a wrong rule in the
+#            Cloudflare dashboard can never make the editor public. No other pod in the cluster reaches n8n.
+#            The editor via `tailscale serve` (8443) still works: that traffic comes from the node itself,
+#            and k3s always allows node -> pod traffic (it is how readiness probes work).
+#
+# Undo: kubectl delete -f n8n-networkpolicy.yaml   (or only ingress: kubectl -n n8n delete networkpolicy n8n-ingress)
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: n8n-egress
+  namespace: n8n
+spec:
+  podSelector:
+    matchLabels:
+      app: n8n
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 100.64.0.0/10
+              - 169.254.0.0/16
+
+---
+
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: n8n-ingress
+  namespace: n8n
+spec:
+  podSelector:
+    matchLabels:
+      app: n8n
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: hooks
+          podSelector:
+            matchLabels:
+              app: gatekeeper
+      ports:
+        - port: 5678
+          protocol: TCP

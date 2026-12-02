@@ -1,0 +1,176 @@
+# License server for a desktop app I sell (namespace: licensing).
+#
+# The only service that is public on the internet: Tailscale Funnel on the node (443) -> NodePort 30080 -> 8080.
+# Customers' apps call it to validate their licence; responses are signed with a private key.
+#
+# Two ports:
+#   8080  public API (licence validation), reached through Funnel
+#   8081  admin API, reached ONLY by the admin-panel pod (ClusterIP Service below + NetworkPolicy)
+#
+# The server is a small Node.js program. Its code is mounted from a ConfigMap (license-server-code) that is
+# built from the app's own repository, so it is not part of this repo.
+#
+# Created by command, never in git (see README, "Secrets"):
+#   license-server-signing-key   file licence-private.pem
+#   license-server-admin-token   file token  (same value as admin-panel-tokens/licensing)
+#
+# On the node, once, before applying:
+#   sudo mkdir -p /srv/licensing/data/releases
+#   sudo chown 10001:10001 /srv/licensing/data /srv/licensing/data/customers.json
+#   (releases/ stays owned by the admin user, world-readable 755/644: the release script writes there over scp)
+#
+# Apply:  kubectl apply -f license-server.yaml -f license-server-networkpolicy.yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: licensing
+
+---
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: license-server
+  namespace: licensing
+  labels:
+    app: license-server
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate   # state is a JSON file on disk: never two writers
+  selector:
+    matchLabels:
+      app: license-server
+  template:
+    metadata:
+      labels:
+        app: license-server
+    spec:
+      automountServiceAccountToken: false   # never talks to the Kubernetes API
+      securityContext:
+        # Own UID that does not exist on the node. It used to be 1000, which on the node is the admin user:
+        # a file dropped by an attacker in /srv/licensing/data would have belonged to that user.
+        runAsUser: 10001
+        runAsGroup: 10001
+        runAsNonRoot: true
+        fsGroup: 10001            # Secret files are group 10001, so the server can read them with mode 0440
+        seccompProfile:
+          type: RuntimeDefault    # blocks syscalls a Node server never uses
+      containers:
+        - name: license-server
+          # Pinned by digest: a restart can never pull a different image. To update: change the digest, test, apply.
+          image: node:22-alpine@sha256:0a7108bf6c7bf5de370ffb1a3ed6be93d405b43ff159f681a8d18c0e2bc2e402
+          workingDir: /app
+          command: ["node", "server.cjs"]
+          ports:
+            - containerPort: 8080
+            - containerPort: 8081
+              name: admin
+          env:
+            - name: PORT
+              value: "8080"
+            - name: DATA_DIR
+              value: "/data"
+            - name: PRIVATE_KEY
+              value: "/secret/licence-private.pem"   # a PATH, never the key itself
+            # The admin API only starts when the token file is present. Without these two variables the server
+            # behaves exactly as before (8080 only).
+            - name: ADMIN_TOKEN
+              value: "/secret-admin/token"
+            - name: ADMIN_PORT
+              value: "8081"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true   # only writes to /data (customers.json) and /tmp
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              memory: "64Mi"
+              cpu: "50m"
+            limits:
+              memory: "512Mi"
+              cpu: "500m"
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          volumeMounts:
+            - name: code
+              mountPath: /app
+            - name: signing-key
+              mountPath: /secret
+              readOnly: true
+            - name: admin-token
+              mountPath: /secret-admin
+              readOnly: true
+            - name: data
+              mountPath: /data
+            # Published releases, read-only on top of /data: the server only reads them, and whoever compromised
+            # the pod could not swap them. Publishing still works because scp writes on the node, not via the pod.
+            - name: releases
+              mountPath: /data/releases
+              readOnly: true
+            - name: tmp                      # the rest of the container is read-only
+              mountPath: /tmp
+      volumes:
+        - name: code
+          configMap:
+            name: license-server-code
+        - name: signing-key
+          secret:
+            secretName: license-server-signing-key
+        - name: admin-token
+          secret:
+            secretName: license-server-admin-token
+            defaultMode: 0440   # root and group 10001 (fsGroup) can read; nobody can write
+        - name: data
+          hostPath:
+            path: /srv/licensing/data
+            type: Directory      # must already exist (so it is never created with the wrong owner)
+        - name: releases
+          hostPath:
+            path: /srv/licensing/data/releases
+            type: Directory
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+
+---
+
+# Public API: NodePort 30080, exposed to the internet by Tailscale Funnel on the node (443 -> 30080).
+apiVersion: v1
+kind: Service
+metadata:
+  name: license-server
+  namespace: licensing
+spec:
+  type: NodePort
+  selector:
+    app: license-server
+  ports:
+    - port: 8080
+      targetPort: 8080
+      nodePort: 30080
+      protocol: TCP
+
+---
+
+# Admin API: ClusterIP = exists only INSIDE the cluster. Opens no port on the node (unlike the NodePort above,
+# which still only carries 8080). The NetworkPolicy lets only the admin-panel pod reach 8081.
+apiVersion: v1
+kind: Service
+metadata:
+  name: license-server-admin
+  namespace: licensing
+spec:
+  type: ClusterIP   # never NodePort or LoadBalancer
+  selector:
+    app: license-server
+  ports:
+    - name: admin
+      port: 8081
+      targetPort: 8081
+      protocol: TCP

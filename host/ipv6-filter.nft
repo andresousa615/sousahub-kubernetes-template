@@ -1,0 +1,30 @@
+#!/usr/sbin/nft -f
+# IPv6 input filter for the node.
+# Why: the ISP gives the server a public IPv6 address and the host had no IPv6 input rules, so only the router's firewall stood
+# between the internet and SSH (22), the k3s API (6443) and the kubelet (10250).
+# This rule drops NEW inbound TCP connections over IPv6 from outside. Still allowed:
+#   - everything arriving through Tailscale (tailscale0) and from the node itself (lo);
+#   - replies to connections the node opened (updates, image pulls, etc.);
+#   - ICMPv6 and link-local fe80::/10 (IPv6 breaks without them);
+#   - UDP (Tailscale uses it for direct connections).
+# IPv4 is untouched: k3s, Funnel and the home LAN stay as they are.
+#
+# Apply (temporary, a reboot undoes it):  sudo nft -f ipv6-filter.nft
+# Inspect:                                 sudo nft list table ip6 sousahub_filter
+# Undo now:                                sudo nft delete table ip6 sousahub_filter
+
+# create the table if missing, then delete it, so the file can be applied repeatedly
+table ip6 sousahub_filter
+delete table ip6 sousahub_filter
+
+table ip6 sousahub_filter {
+  chain input {
+    type filter hook input priority filter; policy accept;
+    iifname "lo" accept
+    iifname "tailscale0" accept
+    ct state established,related accept
+    meta l4proto ipv6-icmp accept
+    ip6 saddr fe80::/10 accept
+    meta l4proto tcp ct state new counter drop
+  }
+}

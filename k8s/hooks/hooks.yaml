@@ -1,0 +1,227 @@
+# Public entry for the website contact form, from the static site (Cloudflare Pages) to n8n:
+#
+#   browser -> Pages Function -> Cloudflare Access (service token) -> Tunnel -> cloudflared -> gatekeeper -> n8n:5678
+#
+# cloudflared only reaches the gatekeeper; the gatekeeper only lets POST /webhook/contacto through.
+# The n8n editor stays tailnet-only. Nothing is port-forwarded on the router: the tunnel dials out.
+#
+# Before applying, create the tunnel in Cloudflare Zero Trust (Networks -> Tunnels) and copy its token:
+#   kubectl apply -f hooks.yaml          # creates the namespace; cloudflared waits for the Secret
+#   read -s TOKEN
+#   kubectl -n hooks create secret generic cloudflared-token --from-literal=TUNNEL_TOKEN="$TOKEN"
+#   unset TOKEN
+# In the tunnel dashboard, exactly ONE public hostname, with no path:
+#   hooks.example.com -> http://gatekeeper.hooks.svc.cluster.local:8080
+# No rule points at n8n: the NetworkPolicy would block it anyway, and n8n only accepts the gatekeeper.
+#
+# Undo: kubectl delete -f hooks.yaml   (deletes the namespace and everything in it)
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: hooks
+
+---
+
+# Gatekeeper (nginx) configuration: 404 for everything except the form webhook.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: gatekeeper-nginx
+  namespace: hooks
+data:
+  default.conf: |
+    server {
+        listen 8080;
+        server_name _;
+        server_tokens off;
+        client_max_body_size 16k;
+
+        # Anything that is not the form webhook: the editor, /rest/, /webhook-test/, other workflows...
+        location / {
+            return 404;
+        }
+
+        location = /webhook/contacto {
+            limit_except POST { deny all; }
+
+            # Only requests that came through Cloudflare Access (it adds this header to what it lets through).
+            # The signature is not validated here: this is a second net in case the tunnel ever ends up without
+            # Access (misconfiguration). Access itself and "Protect with Access" on the tunnel do the validation.
+            if ($http_cf_access_jwt_assertion = "") { return 403; }
+
+            # Service name in a variable + resolver: nginx starts even while n8n is down.
+            resolver 10.43.0.10 valid=30s ipv6=off;   # cluster DNS (k3s kube-dns Service)
+            set $n8n http://n8n.n8n.svc.cluster.local:5678;
+            # Fixed path: n8n always receives /webhook/contacto, whatever the shape of the original request.
+            proxy_pass $n8n/webhook/contacto;
+
+            # Only these headers reach n8n. The Webhook node stores request headers in the execution history,
+            # and the originals carried the Access service-token secret and the JWT.
+            proxy_pass_request_headers off;
+            proxy_set_header Host hooks.example.com;
+            proxy_set_header Content-Type $content_type;
+            # Visitor IP, sent by the Pages Function (CF-Connecting-IP here would be the Function's own IP).
+            # A single value, so N8N_PROXY_HOPS=1 on n8n stays correct.
+            proxy_set_header X-Forwarded-For $http_x_visitor_ip;
+            proxy_set_header X-Forwarded-Proto https;
+            proxy_connect_timeout 5s;
+            proxy_read_timeout 30s;
+        }
+    }
+
+---
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gatekeeper
+  namespace: hooks
+spec:
+  replicas: 1
+  strategy:
+    type: RollingUpdate   # stateless: the new pod is ready before the old one leaves
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app: gatekeeper
+  template:
+    metadata:
+      labels:
+        app: gatekeeper
+      annotations:
+        # Changing the ConfigMap does not restart the pod. After editing it, bump this value or run:
+        #   kubectl -n hooks rollout restart deployment/gatekeeper
+        config: "gatekeeper-nginx v1"
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsUser: 101    # nginx user of the nginx-unprivileged image
+        runAsGroup: 101
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: nginx
+          image: nginxinc/nginx-unprivileged:1.28.2-alpine@sha256:7377697a821c131a924a7105fafbe7414db4e9fcc77a6f08f776f33f141ec3f8
+          ports:
+            - containerPort: 8080
+          # TCP, not HTTP: the gatekeeper has no path that answers 200, and it should stay that way.
+          readinessProbe:
+            tcpSocket:
+              port: 8080
+            initialDelaySeconds: 2
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket:
+              port: 8080
+            periodSeconds: 20
+            failureThreshold: 3
+          resources:
+            requests:
+              memory: "16Mi"
+              cpu: "10m"
+            limits:
+              memory: "64Mi"
+              cpu: "200m"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: config
+              mountPath: /etc/nginx/conf.d   # replaces the image's default.conf
+              readOnly: true
+            - name: tmp                      # unprivileged nginx writes its PID and temp files here
+              mountPath: /tmp
+      volumes:
+        - name: config
+          configMap:
+            name: gatekeeper-nginx
+        - name: tmp
+          emptyDir:
+            sizeLimit: 16Mi
+
+---
+
+apiVersion: v1
+kind: Service
+metadata:
+  name: gatekeeper
+  namespace: hooks
+spec:
+  type: ClusterIP   # cluster-internal; only cloudflared comes here
+  selector:
+    app: gatekeeper
+  ports:
+    - port: 8080
+      targetPort: 8080
+      protocol: TCP
+
+---
+
+# Cloudflare Tunnel: connects from the inside out, so no port is open on the router.
+# Cloudflare only supports versions less than a year old: review every 6 months
+# (https://github.com/cloudflare/cloudflared/releases) and update tag and digest together.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cloudflared
+  namespace: hooks
+spec:
+  replicas: 2   # if one replica restarts, the other keeps the tunnel up (does not help if the node goes down)
+  selector:
+    matchLabels:
+      app: cloudflared
+  template:
+    metadata:
+      labels:
+        app: cloudflared
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsUser: 65532   # nonroot user of the image
+        runAsGroup: 65532
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: cloudflared
+          image: cloudflare/cloudflared:2026.10.7@sha256:4955524aeaa379e154023d5a027c250f7b35041a2e7e950cf13f144bc9b9c5ba
+          # the image already starts with "cloudflared --no-autoupdate"; the token comes from TUNNEL_TOKEN
+          args: ["tunnel", "--metrics", "0.0.0.0:2000", "run"]
+          env:
+            - name: TUNNEL_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: cloudflared-token
+                  key: TUNNEL_TOKEN
+          ports:
+            - containerPort: 2000   # metrics and /ready; no NetworkPolicy lets any pod reach it
+          readinessProbe:
+            httpGet:
+              path: /ready          # 200 once connected to Cloudflare
+              port: 2000
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /ready
+              port: 2000
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            failureThreshold: 3
+          resources:
+            requests:
+              memory: "32Mi"
+              cpu: "10m"
+            limits:
+              memory: "256Mi"
+              cpu: "500m"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]

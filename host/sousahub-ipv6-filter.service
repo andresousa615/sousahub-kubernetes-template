@@ -1,0 +1,22 @@
+# Applies the IPv6 input filter (ipv6-filter.nft) on every boot, before the network comes up.
+# Install (on the node):
+#   sudo mkdir -p /etc/sousahub
+#   sudo cp ipv6-filter.nft /etc/sousahub/
+#   sudo cp sousahub-ipv6-filter.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now sousahub-ipv6-filter
+# Status:   systemctl status sousahub-ipv6-filter --no-pager
+# Disable:  sudo systemctl disable --now sousahub-ipv6-filter   (removes the rule and stops applying it on boot)
+[Unit]
+Description=sousahub IPv6 input filter (Tailscale and replies only)
+Wants=network-pre.target
+Before=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/sousahub/ipv6-filter.nft
+ExecStop=/usr/sbin/nft delete table ip6 sousahub_filter
+
+[Install]
+WantedBy=multi-user.target

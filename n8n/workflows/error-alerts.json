@@ -1,0 +1,52 @@
+{
+  "name": "Site · Erros do formulário",
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "a1257923-d019-4322-9be7-3d7f1e8820fd",
+      "name": "Quando um fluxo falha",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "sendTo": "owner@example.com",
+        "subject": "=⚠️ n8n: falhou «{{ $json.workflow.name }}»",
+        "emailType": "text",
+        "message": "=Um fluxo do n8n falhou.\n\nFluxo: {{ $json.workflow.name }}\nNó: {{ $json.execution.lastNodeExecuted || '(desconhecido)' }}\nErro: {{ ($json.execution.error?.message || '(sem mensagem)').slice(0, 300) }}\nModo: {{ $json.execution.mode }}\nQuando: {{ $now.setZone('Europe/Lisbon').toFormat('yyyy-MM-dd HH:mm') }}\n\nExecução (só na tailnet): {{ $json.execution.url || '(sem link)' }}\n\nSe for o formulário, a pessoa viu a mensagem de erro do site. Os dados do pedido estão na execução (apagada ao fim de 14 dias).",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "id": "4ba8e72e-1dbc-4a7a-bf63-8e6739d0bd89",
+      "name": "E-mail de erro para o dono",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        240,
+        0
+      ],
+      "webhookId": "d99074d9-e2af-4c67-bb54-2fa6a3461d8e"
+    }
+  ],
+  "connections": {
+    "Quando um fluxo falha": {
+      "main": [
+        [
+          {
+            "node": "E-mail de erro para o dono",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  }
+}

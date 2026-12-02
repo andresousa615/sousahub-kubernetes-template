@@ -1,0 +1,54 @@
+# Isolation of the license server, the only service that is public on the internet.
+#
+# Egress: NONE (not even DNS). The server only answers requests, it never needs to call out. If the pod were
+# compromised it could not reach n8n, Jellyfin, the home LAN, the tailnet or the Kubernetes API, and could not open
+# connections to the internet.
+# Caveat: replies to requests that arrive through Funnel still go out (they belong to inbound connections), so
+# whoever controls the process could still hand data back to whoever asks. This limits damage; it does not remove it.
+#
+# Ingress:
+#   8080  anyone (Funnel -> NodePort 30080 -> 8080, plus the probe)
+#   8081  only the admin-panel pod (namespace admin-panel, label app: admin-panel)
+#
+# Test after applying: from a phone OFF the tailnet open the public URL, and check a licensed app still validates.
+# Undo: kubectl delete -f license-server-networkpolicy.yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: license-server-no-egress
+  namespace: licensing
+spec:
+  podSelector:
+    matchLabels:
+      app: license-server
+  policyTypes: ["Egress"]
+  # no egress list: no outbound traffic is allowed
+
+---
+
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: license-server-ingress
+  namespace: licensing
+spec:
+  podSelector:
+    matchLabels:
+      app: license-server
+  policyTypes: ["Ingress"]
+  ingress:
+    # public API, from anywhere, only on 8080
+    - ports:
+        - port: 8080
+          protocol: TCP
+    # admin API, only from the admin panel, only on 8081
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: admin-panel
+          podSelector:
+            matchLabels:
+              app: admin-panel
+      ports:
+        - port: 8081
+          protocol: TCP

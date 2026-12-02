@@ -1,0 +1,123 @@
+# Isolation of the hooks namespace (see hooks.yaml): deny everything, then open only cloudflared -> gatekeeper -> n8n.
+#   gatekeeper  <- only cloudflared, on 8080
+#   gatekeeper  -> only cluster DNS and n8n:5678 (the path is pinned in nginx; here only the port)
+#   cloudflared -> cluster DNS, the gatekeeper and the public internet (Cloudflare). It CANNOT reach n8n: even with
+#                  a wrong rule in the tunnel dashboard, the n8n editor never becomes public.
+#                  Never the home LAN, the tailnet or the rest of the cluster.
+#   cloudflared <- nobody (probes come from the node itself, which k3s always allows)
+# On its side, n8n only accepts the gatekeeper (../n8n/n8n-networkpolicy.yaml, n8n-ingress).
+# Note: kubectl port-forward does not go through NetworkPolicies, so it still works for testing.
+#
+# Undo: kubectl delete -f hooks-networkpolicy.yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  namespace: hooks
+spec:
+  podSelector: {}
+  policyTypes: ["Ingress", "Egress"]
+
+---
+
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: gatekeeper-ingress
+  namespace: hooks
+spec:
+  podSelector:
+    matchLabels:
+      app: gatekeeper
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: cloudflared
+      ports:
+        - port: 8080
+          protocol: TCP
+
+---
+
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: gatekeeper-egress
+  namespace: hooks
+spec:
+  podSelector:
+    matchLabels:
+      app: gatekeeper
+  policyTypes: ["Egress"]
+  egress:
+    # cluster DNS (nginx resolver, to find the n8n Service)
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+    # n8n
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: n8n
+          podSelector:
+            matchLabels:
+              app: n8n
+      ports:
+        - port: 5678
+          protocol: TCP
+
+---
+
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: cloudflared-egress
+  namespace: hooks
+spec:
+  podSelector:
+    matchLabels:
+      app: cloudflared
+  policyTypes: ["Egress"]
+  egress:
+    # cluster DNS
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+    # the gatekeeper
+    - to:
+        - podSelector:
+            matchLabels:
+              app: gatekeeper
+      ports:
+        - port: 8080
+          protocol: TCP
+    # Cloudflare: public internet, excluding the home LAN, the cluster (10.x) and Tailscale (100.64/10)
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 100.64.0.0/10
+              - 169.254.0.0/16

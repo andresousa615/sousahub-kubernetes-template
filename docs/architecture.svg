@@ -1,0 +1,180 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 735" role="img" aria-labelledby="t d">
+  <title id="t">sousahub architecture</title>
+  <desc id="d">Five ways into a single-node k3s server, each landing in its own namespace: a Cloudflare tunnel for the website form, Tailscale Funnel for the license server, the tailnet for the requests app and the admin panel, and the home LAN for Jellyfin. The router forwards no ports.</desc>
+  <style>
+    :root { --bg:#f6f7f9; --surface:#ffffff; --fg:#18202b; --muted:#5a6678; --line:#cfd6df; --accent:#1d5fa8; --accent-soft:#e3edf8; --warn:#9a6200; }
+    @media (prefers-color-scheme: dark) {
+      :root { --bg:#11161d; --surface:#19202a; --fg:#e4e9f0; --muted:#9aa6b6; --line:#334050; --accent:#7fb2ec; --accent-soft:#1d2c3f; --warn:#f0b75a; }
+    }
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 12.5px; fill: var(--fg); }
+    .bg { fill: var(--bg); }
+    .zone { fill: none; stroke: var(--line); stroke-width: 1.2; stroke-dasharray: 3 4; }
+    .box { fill: var(--surface); stroke: var(--line); stroke-width: 1.2; }
+    .ns { fill: var(--surface); stroke: var(--accent); stroke-width: 1.3; }
+    .entry { fill: var(--accent-soft); stroke: var(--accent); stroke-width: 1.3; }
+    .inner { fill: var(--accent-soft); stroke: var(--accent); stroke-width: 1; }
+    .t { font-weight: 600; font-size: 13.5px; }
+    .s { fill: var(--muted); font-size: 11.5px; }
+    .m { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; fill: var(--muted); }
+    .z { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; letter-spacing: .06em; fill: var(--accent); }
+    .w { fill: var(--warn); font-size: 11.5px; font-weight: 600; }
+    .edge { stroke: var(--fg); stroke-width: 1.4; fill: none; }
+    .admin { stroke: var(--accent); stroke-width: 1.6; fill: none; stroke-dasharray: 5 4; }
+    .ah { fill: var(--fg); }
+    .ah-a { fill: var(--accent); }
+  </style>
+  <defs>
+    <marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah"/></marker>
+    <marker id="ara" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="ah-a"/></marker>
+  </defs>
+
+  <rect x="0" y="0" width="1000" height="735" class="bg"/>
+
+  <!-- column labels -->
+  <text x="20" y="38" class="z">WHO</text>
+  <text x="250" y="38" class="z">WAY IN</text>
+
+  <!-- actors -->
+  <rect x="20" y="58" width="190" height="80" rx="8" class="box"/>
+  <text x="34" y="84" class="t">Website visitor</text>
+  <text x="34" y="104" class="s">contact form on my</text>
+  <text x="34" y="120" class="s">website (Cloudflare Pages)</text>
+
+  <rect x="20" y="174" width="190" height="80" rx="8" class="box"/>
+  <text x="34" y="200" class="t">My desktop product</text>
+  <text x="34" y="220" class="s">each copy checks its</text>
+  <text x="34" y="236" class="s">licence over the internet</text>
+
+  <rect x="20" y="290" width="190" height="80" rx="8" class="box"/>
+  <text x="34" y="316" class="t">Customer's phone</text>
+  <text x="34" y="336" class="s">PWA, invited onto the</text>
+  <text x="34" y="352" class="s">tailnet, passkey login</text>
+
+  <rect x="20" y="406" width="190" height="80" rx="8" class="box"/>
+  <text x="34" y="432" class="t">Me (laptop, phone)</text>
+  <text x="34" y="452" class="s">kubectl, ssh, n8n editor,</text>
+  <text x="34" y="468" class="s">admin panel</text>
+
+  <rect x="20" y="522" width="190" height="80" rx="8" class="box"/>
+  <text x="34" y="548" class="t">TV and devices at home</text>
+  <text x="34" y="568" class="s">Jellyfin app or browser</text>
+  <text x="34" y="584" class="s">on the home LAN</text>
+
+  <!-- entries -->
+  <rect x="250" y="58" width="190" height="80" rx="8" class="entry"/>
+  <text x="264" y="84" class="t">Cloudflare</text>
+  <text x="264" y="104" class="s">Access (service token)</text>
+  <text x="264" y="120" class="s">+ Tunnel, dialled out</text>
+
+  <rect x="250" y="174" width="190" height="80" rx="8" class="entry"/>
+  <text x="264" y="200" class="t">Tailscale Funnel</text>
+  <text x="264" y="220" class="s">public :443 on the node</text>
+  <text x="264" y="236" class="m">→ NodePort 30080</text>
+
+  <rect x="250" y="290" width="190" height="196" rx="8" class="entry"/>
+  <text x="264" y="316" class="t">Tailscale tailnet</text>
+  <text x="264" y="336" class="s">WireGuard, ACLs per user</text>
+  <text x="264" y="352" class="s">and per tag</text>
+  <text x="264" y="392" class="m">sidecars: requests,</text>
+  <text x="264" y="408" class="m">admin-panel (HTTPS)</text>
+  <text x="264" y="432" class="m">node: ssh :22, k3s :6443,</text>
+  <text x="264" y="448" class="m">n8n editor via</text>
+  <text x="264" y="464" class="m">tailscale serve :8443</text>
+
+  <rect x="250" y="522" width="190" height="80" rx="8" class="box"/>
+  <text x="264" y="548" class="t">Home router</text>
+  <text x="264" y="568" class="w">no port forwarding</text>
+  <text x="264" y="584" class="m">LAN → NodePort 30096</text>
+
+  <!-- node zone -->
+  <rect x="470" y="12" width="510" height="708" rx="12" class="zone"/>
+  <text x="490" y="38" class="z">SOUSAHUB · UBUNTU SERVER · K3S, ONE NODE</text>
+
+  <!-- hooks -->
+  <rect x="490" y="50" width="300" height="96" rx="8" class="ns"/>
+  <text x="502" y="67" class="z">ns hooks · default deny</text>
+  <rect x="502" y="76" width="118" height="56" rx="6" class="inner"/>
+  <text x="514" y="99" class="t">cloudflared</text>
+  <text x="514" y="118" class="m">2 replicas</text>
+  <rect x="658" y="76" width="120" height="56" rx="6" class="inner"/>
+  <text x="670" y="99" class="t">gatekeeper</text>
+  <text x="670" y="118" class="m">nginx, 404 else</text>
+  <path d="M620 104 H656" class="edge" marker-end="url(#ar)"/>
+
+  <!-- n8n -->
+  <rect x="820" y="50" width="145" height="96" rx="8" class="ns"/>
+  <text x="832" y="67" class="z">ns n8n</text>
+  <text x="832" y="90" class="t">n8n + JS runner</text>
+  <text x="832" y="108" class="m">in: gatekeeper</text>
+  <text x="832" y="124" class="m">out: DNS, internet</text>
+  <text x="832" y="140" class="m">history: 14 days</text>
+  <path d="M778 104 H818" class="edge" marker-end="url(#ar)"/>
+  <text x="975" y="160" class="m" text-anchor="end">POST /webhook/contacto only</text>
+
+  <!-- licensing -->
+  <rect x="490" y="166" width="300" height="96" rx="8" class="ns"/>
+  <text x="502" y="183" class="z">ns licensing</text>
+  <text x="502" y="206" class="t">license-server</text>
+  <text x="502" y="226" class="m">:8080 public · :8081 admin (ClusterIP)</text>
+  <text x="502" y="244" class="m">egress: none, not even DNS</text>
+
+  <!-- requests -->
+  <rect x="490" y="282" width="300" height="96" rx="8" class="ns"/>
+  <text x="502" y="299" class="z">ns requests</text>
+  <text x="502" y="322" class="t">tailscale sidecar → requests</text>
+  <text x="502" y="342" class="m">userspace: no root, no NET_ADMIN</text>
+  <text x="502" y="360" class="m">egress: DNS + :443 only</text>
+
+  <!-- admin panel -->
+  <rect x="490" y="398" width="300" height="96" rx="8" class="ns"/>
+  <text x="502" y="415" class="z">ns admin-panel</text>
+  <text x="502" y="438" class="t">tailscale sidecar → panel</text>
+  <text x="502" y="458" class="m">ACL + identity header + passkey</text>
+  <text x="502" y="476" class="m">no ingress · no Kubernetes API</text>
+
+  <!-- media -->
+  <rect x="490" y="514" width="300" height="96" rx="8" class="ns"/>
+  <text x="502" y="531" class="z">ns media</text>
+  <text x="502" y="554" class="t">Jellyfin · NodePort 30096</text>
+  <text x="502" y="574" class="m">library mounted read-only</text>
+  <text x="502" y="592" class="m">egress: DNS + internet</text>
+
+  <!-- admin API links -->
+  <path d="M790 446 H808 V214 H794" class="admin" marker-end="url(#ara)"/>
+  <path d="M808 330 H794" class="admin" marker-end="url(#ara)"/>
+  <text x="820" y="300" class="t" style="fill:var(--accent)">admin APIs</text>
+  <text x="820" y="320" class="s">:8081 on each service,</text>
+  <text x="820" y="336" class="s">reachable only from the</text>
+  <text x="820" y="352" class="s">admin-panel pod; both</text>
+  <text x="820" y="368" class="s">sides have a policy</text>
+
+  <!-- storage -->
+  <rect x="490" y="628" width="230" height="78" rx="8" class="box"/>
+  <text x="502" y="652" class="t">SSD 256 GB</text>
+  <text x="502" y="672" class="s">Ubuntu, k3s, PVCs (local-path)</text>
+  <text x="502" y="690" class="m">n8n data · Jellyfin config</text>
+  <rect x="735" y="628" width="230" height="78" rx="8" class="box"/>
+  <text x="747" y="652" class="t">HDD 1 TB at /srv</text>
+  <text x="747" y="672" class="s">media library, service data</text>
+  <text x="747" y="690" class="m">hostPath, fixed owners</text>
+
+  <!-- flows -->
+  <path d="M210 98 H248" class="edge" marker-end="url(#ar)"/>
+  <path d="M440 98 H500" class="edge" marker-end="url(#ar)"/>
+  <path d="M210 214 H248" class="edge" marker-end="url(#ar)"/>
+  <path d="M440 214 H488" class="edge" marker-end="url(#ar)"/>
+  <path d="M210 330 H248" class="edge" marker-end="url(#ar)"/>
+  <path d="M440 330 H488" class="edge" marker-end="url(#ar)"/>
+  <path d="M210 446 H248" class="edge" marker-end="url(#ar)"/>
+  <path d="M440 446 H488" class="edge" marker-end="url(#ar)"/>
+  <path d="M210 562 H248" class="edge" marker-end="url(#ar)"/>
+  <path d="M440 562 H488" class="edge" marker-end="url(#ar)"/>
+
+  <!-- legend / notes -->
+  <path d="M20 646 H52" class="edge" marker-end="url(#ar)"/>
+  <text x="62" y="650" class="s">request path (each lands in its own namespace)</text>
+  <path d="M20 670 H52" class="admin" marker-end="url(#ara)"/>
+  <text x="62" y="674" class="s">admin traffic between services</text>
+  <text x="20" y="700" class="s">IPv6: nftables drops new inbound TCP</text>
+  <text x="20" y="716" class="s">unless it arrives on tailscale0</text>
+</svg>

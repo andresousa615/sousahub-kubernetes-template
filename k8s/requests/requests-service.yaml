@@ -1,0 +1,273 @@
+# Requests service (namespace: requests): a small web app (PWA) where customers ask for official documents. The
+# service queues each request and fetches the document from an external web portal with headless Chromium
+# (Playwright), storing the portal credentials encrypted at rest.
+#
+# One pod, two containers:
+#   requests   the service (private image on GHCR), plain HTTP on 8080, admin API on 8081;
+#   tailscale  joins the tailnet as "requests" and serves HTTPS at https://requests.<tailnet>.ts.net,
+#              forwarding everything to localhost:8080.
+#
+# The customer app has NO Service: its only way in is the tailscale container inside the pod itself.
+# There is exactly one ClusterIP Service (end of file), for the admin API on 8081, and the NetworkPolicy lets only
+# the admin-panel pod reach it.
+#
+# Created by command, never in git (see README, "Secrets"):
+#   ghcr-pull                     image pull secret (token with read:packages only)
+#   requests-credentials-key      file key   (32 random bytes, base64; encrypts stored portal credentials)
+#   requests-admin-token          file token (same value as admin-panel-tokens/requests)
+#   requests-tailscale-authkey    TS_AUTHKEY (single use, tag:requests; delete it after the first start)
+#
+# On the node, once:  /srv/requests/data owned by 10001:10001 and /srv/requests/tailscale by 10002:10002, both 700.
+# Apply:  kubectl apply -f requests-service.yaml -f requests-networkpolicy.yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  # Own namespace, separate from licensing: Secrets and NetworkPolicies are per namespace, so the credentials
+  # key and the licence signing key never live together, and a badly written rule in one cannot open the other.
+  name: requests
+
+---
+
+# `tailscale serve` configuration (the file equivalent of `tailscale serve --bg 8080`):
+#   TCP 443 with HTTPS: Tailscale accepts on 443 and handles the certificate (Let's Encrypt, automatic);
+#   Web: everything under "/" goes to http://127.0.0.1:8080. It must be the whole "/": the app, the API and the
+#   service worker have to share one origin.
+# ${TS_CERT_DOMAIN} is substituted by the container itself with the full name.
+# There is no "AllowFunnel": the service is only visible inside the tailnet, never on the internet.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: requests-tailscale-serve
+  namespace: requests
+data:
+  serve.json: |
+    {
+      "TCP": { "443": { "HTTPS": true } },
+      "Web": {
+        "${TS_CERT_DOMAIN}:443": {
+          "Handlers": { "/": { "Proxy": "http://127.0.0.1:8080" } }
+        }
+      }
+    }
+
+---
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: requests
+  namespace: requests
+  labels:
+    app: requests
+spec:
+  # ALWAYS one replica. The queue and the sessions live in one process: with two, the same request would be
+  # fetched twice and both would write the same files under /data.
+  replicas: 1
+  # Recreate: with RollingUpdate there would be a few seconds with two pods, i.e. two services on the same data
+  # directory and two "requests" devices on the tailnet with the same identity.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: requests
+  template:
+    metadata:
+      labels:
+        app: requests   # also the label the NetworkPolicy selects
+    spec:
+      automountServiceAccountToken: false   # neither container talks to the Kubernetes API
+      enableServiceLinks: false             # the pod needs to know nothing about the rest of the cluster
+      imagePullSecrets:
+        - name: ghcr-pull
+      # On stop, Kubernetes sends SIGTERM and waits this long. The service stops taking new work and waits up to
+      # 20 s for what is in flight; anything left half-done goes back to the queue on the next start.
+      terminationGracePeriodSeconds: 45
+      securityContext:
+        runAsNonRoot: true
+        fsGroup: 10001    # Secret files become group 10001 so the service can read them with mode 0440
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        # ---------------------------------------------------------------------------------------------
+        # 1. The service
+        # ---------------------------------------------------------------------------------------------
+        - name: requests
+          # Pinned by digest. Private image; replace OWNER and the digest with your own build.
+          image: ghcr.io/OWNER/requests-service:1.1.1@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          # No "command": the image starts tini -> node server.cjs (tini reaps finished Chromium processes and
+          # forwards SIGTERM to Node).
+          ports:
+            - containerPort: 8080   # customer app (only the tailscale container, over localhost)
+            - containerPort: 8081   # admin API (only the admin panel; see the NetworkPolicy)
+              name: admin
+          env:
+            # The origin passkeys are bound to (and where invitation links point).
+            # WARNING: changing it forces EVERY customer to register a passkey again.
+            - name: ORIGIN
+              value: "https://requests.tailnet-name.ts.net"
+            - name: DATA_DIR
+              value: "/data"
+            - name: PORT
+              value: "8080"
+            # The PATH of the key file, never the key: an env var would show up in `kubectl describe` and in
+            # every child process.
+            - name: CREDENTIALS_KEY
+              value: "/secret/key"
+            - name: ADMIN_TOKEN
+              value: "/secret-admin/token"
+            - name: ADMIN_PORT
+              value: "8081"
+            - name: TZ
+              value: "Europe/Lisbon"
+          securityContext:
+            runAsUser: 10001    # the image's own user; does not exist on the node
+            runAsGroup: 10001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true   # only writes to /data and /tmp
+            capabilities:
+              drop: ["ALL"]
+            # Chromium runs without its own sandbox (normal for Playwright in a container), so it needs no extra
+            # capability. Isolation comes from these restrictions and the NetworkPolicy.
+          volumeMounts:
+            - name: data
+              mountPath: /data        # accounts, sessions, encrypted credentials, queue, documents (kept 7 days)
+            - name: credentials-key
+              mountPath: /secret
+              readOnly: true
+            - name: admin-token
+              mountPath: /secret-admin
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp         # the engine and Chromium work here (HOME=/tmp in the image)
+          # Restarted if /health (which reveals nothing) fails 3 times in a row. The kubelet asks from the node,
+          # and k3s always lets that traffic through, even with the NetworkPolicy closed.
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 30
+            failureThreshold: 3
+          # Each fetch opens a headless Chromium (closed when the queue empties). 1 GiB is the limit the load tests
+          # passed with. /tmp is in memory, so it counts towards this limit.
+          resources:
+            requests:
+              memory: "512Mi"
+              cpu: "100m"
+            limits:
+              memory: "1Gi"
+              cpu: "1000m"
+
+        # ---------------------------------------------------------------------------------------------
+        # 2. Tailscale (the front door)
+        # ---------------------------------------------------------------------------------------------
+        - name: tailscale
+          # Official image pinned by digest. To update:
+          #   docker buildx imagetools inspect tailscale/tailscale:v<version> | grep -m1 Digest
+          image: tailscale/tailscale:v1.104.4@sha256:ed6480b33c6eb67c9cbd203ed42b9fb57e361986725b6856def71b7a3d9e276c
+          env:
+            - name: TS_HOSTNAME            # device name on the tailnet -> requests.<tailnet>.ts.net
+              value: "requests"
+            # Auth key only for the FIRST start (single use). Optional: once joined, the identity lives in
+            # /var/lib/tailscale and the Secret can be deleted; the pod still starts without it.
+            - name: TS_AUTHKEY
+              valueFrom:
+                secretKeyRef:
+                  name: requests-tailscale-authkey
+                  key: TS_AUTHKEY
+                  optional: true
+            - name: TS_AUTH_ONCE           # use the key only if not joined yet
+              value: "true"
+            # Device identity and HTTPS certificate live here (hostPath below). If lost, the device rejoins as
+            # "requests-1", the address changes and every passkey stops working.
+            - name: TS_STATE_DIR
+              value: "/var/lib/tailscale"
+            # Empty on purpose: inside Kubernetes Tailscale would otherwise store its state in a Secret, which
+            # would require giving it access to the Kubernetes API.
+            - name: TS_KUBE_SECRET
+              value: ""
+            # Userspace networking: no tun device, so no root and no NET_ADMIN. It only receives and hands over to
+            # localhost:8080; the service CANNOT use the tailnet to reach other devices.
+            - name: TS_USERSPACE
+              value: "true"
+            - name: TS_SERVE_CONFIG
+              value: "/config/serve.json"
+            - name: TS_ACCEPT_DNS          # keep the normal DNS (the service only needs public names)
+              value: "false"
+            - name: TS_TAILSCALED_EXTRA_ARGS
+              value: "--no-logs-no-support"   # no telemetry logs to Tailscale's servers
+          securityContext:
+            # A DIFFERENT user from the service: if one is compromised it cannot read the other's files.
+            runAsUser: 10002
+            runAsGroup: 10002
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tailscale-state
+              mountPath: /var/lib/tailscale
+            - name: tailscale-serve
+              mountPath: /config
+              readOnly: true
+            - name: tailscale-tmp
+              mountPath: /tmp          # local socket (/tmp/tailscaled.sock)
+          resources:
+            requests:
+              memory: "32Mi"
+              cpu: "10m"
+            limits:
+              memory: "256Mi"
+              cpu: "250m"
+
+      volumes:
+        # Service data on a node folder, like the license server (makes backups simple).
+        - name: data
+          hostPath:
+            path: /srv/requests/data
+            type: Directory
+        - name: tailscale-state
+          hostPath:
+            path: /srv/requests/tailscale
+            type: Directory
+        # 0440: root and group 10001 (fsGroup) can read; nobody can write. Only the service container mounts it.
+        - name: credentials-key
+          secret:
+            secretName: requests-credentials-key
+            defaultMode: 0440
+        - name: admin-token
+          secret:
+            secretName: requests-admin-token
+            defaultMode: 0440
+        - name: tailscale-serve
+          configMap:
+            name: requests-tailscale-serve
+        # In-memory temp dirs: nothing stays on the node's disk after the pod stops (Chromium keeps the portal
+        # session profile there). 512 Mi is the size the tests passed with.
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 512Mi
+        - name: tailscale-tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Mi
+
+---
+
+# Admin API, with a cluster-internal name for the admin panel: requests-admin.requests.svc.cluster.local:8081.
+# ClusterIP: opens no port on the node or on the tailnet. Only 8081: the customer app (8080) still has no Service.
+apiVersion: v1
+kind: Service
+metadata:
+  name: requests-admin
+  namespace: requests
+spec:
+  type: ClusterIP
+  selector:
+    app: requests
+  ports:
+    - name: admin
+      port: 8081
+      targetPort: 8081
+      protocol: TCP

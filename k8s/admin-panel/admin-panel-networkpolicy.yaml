@@ -1,0 +1,86 @@
+# Isolation of the admin panel, in two rules (they apply to BOTH containers, which share the network).
+#
+#   ingress: none. I come in through Tailscale, which is the pod itself dialling out. The liveness probe runs
+#            inside the container (exec), so it needs no ingress either.
+#   egress:  cluster DNS, port 443 on the public internet (Tailscale coordination and relays), and ONLY port 8081
+#            of the two services (their admin APIs). Nothing on the home LAN, the rest of the cluster, or the
+#            services' public ports.
+#
+# On the other side, each service has its own ingress policy that only lets this pod reach 8081
+# (../licensing/license-server-networkpolicy.yaml and ../requests/requests-networkpolicy.yaml).
+# One rule alone is not enough: it takes both sides to open the connection.
+#
+# Undo: kubectl delete -f admin-panel-networkpolicy.yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: admin-panel-ingress
+  namespace: admin-panel
+spec:
+  podSelector:
+    matchLabels:
+      app: admin-panel
+  policyTypes: ["Ingress"]
+  # no ingress list: no inbound traffic is allowed
+
+---
+
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: admin-panel-egress
+  namespace: admin-panel
+spec:
+  podSelector:
+    matchLabels:
+      app: admin-panel
+  policyTypes: ["Egress"]
+  egress:
+    # cluster DNS (for *.svc.cluster.local names and Tailscale's servers)
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+    # license server admin API: only its pod, only 8081
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: licensing
+          podSelector:
+            matchLabels:
+              app: license-server
+      ports:
+        - port: 8081
+          protocol: TCP
+    # requests service admin API: only its pod, only 8081
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: requests
+          podSelector:
+            matchLabels:
+              app: requests
+      ports:
+        - port: 8081
+          protocol: TCP
+    # public internet, 443 only (Tailscale), excluding the LAN, the cluster and the tailnet
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 100.64.0.0/10
+              - 169.254.0.0/16
+      ports:
+        - port: 443
+          protocol: TCP

@@ -1,0 +1,219 @@
+# Admin panel (namespace: admin-panel): licences, app accounts, request log and backup status for the two services.
+#
+# Same pod design as the requests service, two containers:
+#   panel      the service (private image on GHCR), listening ONLY on 127.0.0.1:8080;
+#   tailscale  joins the tailnet as "admin-panel" and serves HTTPS at https://admin-panel.<tailnet>.ts.net.
+#
+# Three layers to get in:
+#   1. Tailscale ACLs: only my user can reach this device;
+#   2. the Tailscale-User-Login header that `tailscale serve` adds to every request (and strips if the browser
+#      sends one), checked by the panel against the owner login;
+#   3. a passkey.
+# The header can only be trusted because the panel listens on 127.0.0.1: nobody except the tailscale container
+# of the same pod can reach it and write that header.
+#
+# The panel has no kubectl and no access to the Kubernetes API: it talks to the services only through their admin
+# APIs (port 8081), each with its own token.
+#
+# Created by command, never in git (see README, "Secrets"):
+#   ghcr-pull                       image pull secret
+#   admin-panel-tokens              files "licensing" and "requests" (the two admin API tokens)
+#   admin-panel-tailscale-authkey   TS_AUTHKEY (single use, tag:admin-panel)
+#   admin-panel-owner (ConfigMap)   OWNER = my Tailscale login, created by command so my e-mail is not in git
+#
+# Apply:  kubectl apply -f admin-panel.yaml -f admin-panel-networkpolicy.yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  # Own namespace: the admin tokens live here, away from the licence signing key and the credentials key.
+  name: admin-panel
+
+---
+
+# Same serve config as the requests service. No "AllowFunnel": the panel is NEVER public.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: admin-panel-tailscale-serve
+  namespace: admin-panel
+data:
+  serve.json: |
+    {
+      "TCP": { "443": { "HTTPS": true } },
+      "Web": {
+        "${TS_CERT_DOMAIN}:443": {
+          "Handlers": { "/": { "Proxy": "http://127.0.0.1:8080" } }
+        }
+      }
+    }
+
+---
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: admin-panel
+  namespace: admin-panel
+  labels:
+    app: admin-panel
+spec:
+  replicas: 1   # sessions and passkey challenges live in one process
+  strategy:
+    type: Recreate   # never two "admin-panel" devices on the tailnet
+  selector:
+    matchLabels:
+      app: admin-panel
+  template:
+    metadata:
+      labels:
+        app: admin-panel   # the label the services' NetworkPolicies allow on port 8081
+    spec:
+      automountServiceAccountToken: false   # the panel does NOT talk to the Kubernetes API
+      enableServiceLinks: false             # it only needs the two addresses in its env
+      imagePullSecrets:
+        - name: ghcr-pull
+      terminationGracePeriodSeconds: 15
+      securityContext:
+        runAsNonRoot: true
+        fsGroup: 10001    # token files become group 10001, readable by the panel with mode 0440
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        # ---------------------------------------------------------------------------------------------
+        # 1. The panel
+        # ---------------------------------------------------------------------------------------------
+        - name: panel
+          # Pinned by digest. Private image; replace OWNER and the digest with your own build.
+          image: ghcr.io/OWNER/admin-panel:1.0.0@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          ports:
+            - containerPort: 8080   # pod localhost only: the tailscale container is the one that reaches it
+          env:
+            # The origin passkeys are bound to. Changing it means registering every device again.
+            - name: ORIGIN
+              value: "https://admin-panel.tailnet-name.ts.net"
+            # My Tailscale login: only requests carrying it in Tailscale-User-Login get in.
+            - name: OWNER
+              valueFrom:
+                configMapKeyRef:
+                  name: admin-panel-owner
+                  key: OWNER
+            - name: DATA_DIR
+              value: "/data"
+            - name: PORT
+              value: "8080"
+            # The admin APIs, by their ClusterIP Service names (they only exist inside the cluster).
+            - name: LICENSING_URL
+              value: "http://license-server-admin.licensing.svc.cluster.local:8081"
+            - name: REQUESTS_URL
+              value: "http://requests-admin.requests.svc.cluster.local:8081"
+            # The PATH of each token, never the token (not visible in kubectl describe or in the environment).
+            - name: LICENSING_TOKEN
+              value: "/secret/licensing"
+            - name: REQUESTS_TOKEN
+              value: "/secret/requests"
+            - name: TZ
+              value: "Europe/Lisbon"
+          securityContext:
+            runAsUser: 10001
+            runAsGroup: 10001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true   # tested this way: the panel only writes to /data
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data
+              mountPath: /data      # my devices' passkeys, sessions, backup status, audit log
+            - name: tokens
+              mountPath: /secret
+              readOnly: true
+          # The probe runs INSIDE the container (exec) because the panel only listens on 127.0.0.1: an HTTP probe
+          # from the kubelet to the pod IP would never reach it. wget comes with the (alpine) image.
+          livenessProbe:
+            exec:
+              command: ["wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/health"]
+            initialDelaySeconds: 10
+            periodSeconds: 30
+            failureThreshold: 3
+          resources:
+            requests:
+              memory: "64Mi"
+              cpu: "20m"
+            limits:
+              memory: "256Mi"
+              cpu: "500m"
+
+        # ---------------------------------------------------------------------------------------------
+        # 2. Tailscale (the front door), same as in the requests service
+        # ---------------------------------------------------------------------------------------------
+        - name: tailscale
+          image: tailscale/tailscale:v1.104.4@sha256:ed6480b33c6eb67c9cbd203ed42b9fb57e361986725b6856def71b7a3d9e276c
+          env:
+            - name: TS_HOSTNAME
+              value: "admin-panel"
+            - name: TS_AUTHKEY
+              valueFrom:
+                secretKeyRef:
+                  name: admin-panel-tailscale-authkey
+                  key: TS_AUTHKEY
+                  optional: true
+            - name: TS_AUTH_ONCE
+              value: "true"
+            - name: TS_STATE_DIR      # losing this folder changes the address and invalidates the passkeys
+              value: "/var/lib/tailscale"
+            - name: TS_KUBE_SECRET
+              value: ""
+            - name: TS_USERSPACE      # no root, no NET_ADMIN; the panel cannot use the tailnet to reach other devices
+              value: "true"
+            - name: TS_SERVE_CONFIG
+              value: "/config/serve.json"
+            - name: TS_ACCEPT_DNS
+              value: "false"
+            - name: TS_TAILSCALED_EXTRA_ARGS
+              value: "--no-logs-no-support"
+          securityContext:
+            runAsUser: 10002   # different user from the panel: neither can read the other's files
+            runAsGroup: 10002
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tailscale-state
+              mountPath: /var/lib/tailscale
+            - name: tailscale-serve
+              mountPath: /config
+              readOnly: true
+            - name: tailscale-tmp
+              mountPath: /tmp
+          resources:
+            requests:
+              memory: "32Mi"
+              cpu: "10m"
+            limits:
+              memory: "256Mi"
+              cpu: "250m"
+
+      volumes:
+        # Panel data: owned by 10001:10001, chmod 700. Holds nothing from the services and no backups.
+        - name: data
+          hostPath:
+            path: /srv/admin-panel/data
+            type: Directory
+        # Tailscale identity and certificate: owned by 10002:10002, chmod 700.
+        - name: tailscale-state
+          hostPath:
+            path: /srv/admin-panel/tailscale
+            type: Directory
+        # The two admin API tokens. 0440: root and group 10001 (fsGroup) read; nobody writes.
+        # Only the panel container mounts them.
+        - name: tokens
+          secret:
+            secretName: admin-panel-tokens
+            defaultMode: 0440
+        - name: tailscale-serve
+          configMap:
+            name: admin-panel-tailscale-serve
+        - name: tailscale-tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Mi

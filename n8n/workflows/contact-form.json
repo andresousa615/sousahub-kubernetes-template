@@ -1,0 +1,231 @@
+{
+  "name": "Site · Pedido de contacto",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "contacto",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "647d72d7-b05f-4f09-86f5-7d163aa7a96a",
+      "name": "Webhook contacto",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        -1248,
+        288
+      ],
+      "webhookId": "a1f0c001-0000-4000-8000-0000000000aa"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Recebe do site: { nome, telefone, quando: 'asap' | 'manha' | 'tarde', origem, idioma, website }\nconst b = $json.body || {};\nconst limpo = (v, max) => String(v ?? '').replace(/[\\u0000-\\u001f\\u007f]/g, ' ').trim().slice(0, max);\n\n// Campo-armadilha: escondido para pessoas, os robôs preenchem-no. Responde «ok» e não faz nada.\nif (limpo(b.website, 200)) {\n  return { json: { valido: false, spam: true } };\n}\n\n// Nome sem HTML nem links (vai para o Calendar e para o e-mail, onde ficariam clicáveis): só letras, espaços, ' e -\nconst nome = limpo(b.nome, 200).normalize('NFC').replace(/[^\\p{L}\\p{M}'’ -]+/gu, ' ').replace(/\\s+/g, ' ').trim().slice(0, 80).trim();\nconst quando = limpo(b.quando, 10);\nlet tel = limpo(b.telefone, 30).replace(/[\\s.\\-()]/g, '');\nif (tel.startsWith('00')) tel = '+' + tel.slice(2);\nif (/^[29]\\d{8}$/.test(tel)) tel = '+351' + tel;\n\n// Mesmas regras da validação do telefone no site (mudar nos dois sítios). Só se liga para a UE/EEE,\n// Reino Unido, Suíça, Brasil, EUA e Canadá: o resto são sobretudo destinos da fraude das chamadas de retorno.\nconst PAISES = ['30','31','32','33','34','36','39','40','41','43','44','45','46','47','48','49','55','352','353','354','356','357','358','359','370','371','372','385','386','420','421','423'];\nconst NANP_FORA = /^\\+1(242|246|264|268|284|345|441|473|649|658|664|670|671|684|721|758|767|784|809|829|849|868|869|876)/;\nfunction erroTelefone(t) {\n  if (/^\\+351[29]\\d{8}$/.test(t)) return null;\n  if (!/^\\+(?!351)\\d{8,15}$/.test(t)) return 'telefone';\n  if (t.startsWith('+1')) return !/^\\+1[2-9]\\d{2}[2-9]\\d{6}$/.test(t) ? 'telefone' : NANP_FORA.test(t) ? 'pais' : null;\n  return PAISES.some((p) => t.startsWith('+' + p)) ? null : 'pais';\n}\n\nconst erros = [];\nconst et = erroTelefone(tel);\nif (et) erros.push(et);\nif (!['asap', 'manha', 'tarde'].includes(quando)) erros.push('quando');\nif (erros.length) {\n  return { json: { valido: false, spam: false, erros } };\n}\n\n// Hora do evento no Calendar: agora, ou o início do próximo período em dia útil\nconst agora = DateTime.now().setZone('Europe/Lisbon').startOf('minute');\nconst periodos = { manha: [9, 12], tarde: [14, 18] };\nlet inicio = agora;\nif (quando !== 'asap') {\n  const [de, ate] = periodos[quando];\n  let dia = agora.startOf('day');\n  if (agora.hour >= ate) dia = dia.plus({ days: 1 });\n  while (dia.weekday > 5) dia = dia.plus({ days: 1 }); // sábado e domingo passam para segunda\n  inicio = dia.set({ hour: de });\n  if (inicio < agora) inicio = agora; // já estamos dentro do período\n}\n\nconst origens = { inicio: 'Página inicial', consultoria: 'Consultoria', formacoes: 'Formações' };\nconst textoQuando = { asap: 'assim que possível', manha: 'de manhã (9h–12h)', tarde: 'à tarde (14h–18h)' }[quando];\n\nreturn {\n  json: {\n    valido: true,\n    nome: nome || 'sem nome',\n    telefone: tel,\n    quando: textoQuando,\n    origem: origens[b.origem] ?? 'desconhecida',\n    idioma: b.idioma === 'en' ? 'en' : 'pt',\n    inicio: inicio.toISO(),\n    fim: inicio.plus({ minutes: 15 }).toISO(),\n    recebido: agora.toFormat('dd/MM/yyyy HH:mm'),\n    // Número estrangeiro: confirmar o país (e se não é um número pago) antes de ligar\n    aviso: tel.startsWith('+351') ? '' : ' ⚠ número estrangeiro',\n  },\n};\n"
+      },
+      "id": "4a3812ca-3704-487f-b46b-bfe6e0f69f01",
+      "name": "Validar",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -1040,
+        288
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "a1f0c001-0000-4000-8000-0000000000c1",
+              "leftValue": "={{ $json.valido }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "e5fb176c-8480-4a9f-8a48-7bf5dd09d9cb",
+      "name": "Válido?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        -816,
+        288
+      ]
+    },
+    {
+      "parameters": {
+        "calendar": {
+          "__rl": true,
+          "value": "owner@example.com",
+          "mode": "list",
+          "cachedResultName": "owner@example.com"
+        },
+        "start": "={{ $json.inicio }}",
+        "end": "={{ $json.fim }}",
+        "useDefaultReminders": false,
+        "additionalFields": {
+          "description": "=Pedido de contacto pelo site.\n\nNome: {{ $json.nome }}\nTelefone: {{ $json.telefone }}\nQuando: {{ $json.quando }}\nPágina: {{ $json.origem }}\nIdioma: {{ $json.idioma }}\nRecebido: {{ $json.recebido }}",
+          "summary": "=📞 Ligar a {{ $json.nome }} — {{ $json.telefone }}{{ $json.aviso }}"
+        },
+        "remindersUi": {
+          "remindersValues": [
+            {
+              "method": "popup"
+            }
+          ]
+        }
+      },
+      "id": "2240c2db-d044-4370-bac9-7d1c29a96d24",
+      "name": "Evento no Calendar",
+      "type": "n8n-nodes-base.googleCalendar",
+      "typeVersion": 1.3,
+      "position": [
+        -592,
+        176
+      ]
+    },
+    {
+      "parameters": {
+        "sendTo": "owner@example.com",
+        "subject": "=📞 Pedido de contacto: {{ $('Validar').item.json.nome }} ({{ $('Validar').item.json.quando }}){{ $('Validar').item.json.aviso }}",
+        "emailType": "text",
+        "message": "=Novo pedido de contacto pelo site.\n\nNome: {{ $('Validar').item.json.nome }}\nTelefone: {{ $('Validar').item.json.telefone }}\nQuando: {{ $('Validar').item.json.quando }}\nPágina: {{ $('Validar').item.json.origem }}\nIdioma: {{ $('Validar').item.json.idioma }}\nRecebido: {{ $('Validar').item.json.recebido }}\n\nEvento no Calendar: {{ $json.htmlLink }}",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "id": "dfa555fa-f440-4247-b607-13be2095c77e",
+      "name": "E-mail para o dono",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        -368,
+        176
+      ],
+      "webhookId": "df6a1fda-ac52-40ab-b66c-cc178a47d2d3"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={ \"ok\": true }",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "f7ecbe1d-47c8-4faa-8213-52fcaeb4684a",
+      "name": "Responder ok",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        -160,
+        176
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { ok: $json.spam === true, erros: $json.erros || [] } }}",
+        "options": {
+          "responseCode": "={{ $json.spam ? 200 : 400 }}"
+        }
+      },
+      "id": "b17a9801-90b5-4b7b-8f2b-1ff784ff4326",
+      "name": "Responder erro",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        -592,
+        400
+      ]
+    }
+  ],
+  "connections": {
+    "Webhook contacto": {
+      "main": [
+        [
+          {
+            "node": "Validar",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validar": {
+      "main": [
+        [
+          {
+            "node": "Válido?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Válido?": {
+      "main": [
+        [
+          {
+            "node": "Evento no Calendar",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Responder erro",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Evento no Calendar": {
+      "main": [
+        [
+          {
+            "node": "E-mail para o dono",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "E-mail para o dono": {
+      "main": [
+        [
+          {
+            "node": "Responder ok",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timeSavedMode": "fixed",
+    "callerPolicy": "workflowsFromSameOwner",
+    "executionTimeout": 600,
+    "availableInMCP": false,
+    "errorWorkflow": "p1i3NK1o9aiiNaZI",
+    "saveDataErrorExecution": "all",
+    "saveExecutionProgress": true,
+    "saveManualExecutions": true
+  }
+}
